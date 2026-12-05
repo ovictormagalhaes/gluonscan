@@ -8,6 +8,29 @@ lockstep: one version, one tag, all crates.
 
 ## [Unreleased]
 
+## [0.3.3-beta.1] - 2026-12-05
+
+### Fixed
+
+- **A Kamino obligation reads right after a transaction.** The legs come from the newest point of
+  the obligation's hourly `metrics/history`, which the API publishes about an hour late. After a
+  deposit, withdraw, borrow or repay, that point predates the change, so the read failed as
+  retryable for one to two hours. The same happened to an obligation with no point yet or whose
+  newest point was over 4h old. In those cases the legs are now computed from the account `state`
+  and the market's reserve accounts, read in one `getMultipleAccounts` call:
+  - a deposit's collateral shares convert to underlying at the reserve's exchange rate;
+  - a borrow grows by the reserve's cumulative borrow rate over the rate stored with it;
+  - both are valued at the reserve's oracle price.
+
+  The health factor comes from the obligation's `refreshedStats`, which the API refreshes on every
+  request. The legs' USD totals must match those stats within `MAX_ONCHAIN_STATS_GAP` (1%).
+  The read fails as retryable on a reserve price older than `MAX_POINT_AGE_SECS`. It fails as
+  `Integrity` when a reserve account:
+  - has another size, discriminator, market or mint;
+  - has decimals that differ from its mint's;
+  - has a zero price or zero collateral supply;
+  - has a borrow rate index below the debt's.
+
 ## [0.3.2] - 2026-11-22
 
 Stable release of the 0.3.2 line; the API is the 0.3.2-beta.1 surface, unchanged. Hyperliquid
