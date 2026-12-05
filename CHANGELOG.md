@@ -24,12 +24,27 @@ lockstep: one version, one tag, all crates.
 
   The health factor comes from the obligation's `refreshedStats`, which the API refreshes on every
   request. The legs' USD totals must match those stats within `MAX_ONCHAIN_STATS_GAP` (1%).
-  The read fails as retryable on a reserve price older than `MAX_POINT_AGE_SECS`. It fails as
-  `Integrity` when a reserve account:
-  - has another size, discriminator, market or mint;
+
+  The read fails as retryable when:
+  - a reserve was refreshed before the obligation's last update (the RPC node lags the API);
+  - a reserve price is older than `MAX_ONCHAIN_PRICE_AGE_SECS` (15 min);
+  - the `refreshedStats` equal the values the account stored at its last update;
+  - the totals miss the stats while a price is older than `MAX_FRESH_PRICE_AGE_SECS` (120s), since
+    the market may have moved after that price.
+
+  It fails as `Integrity` when a reserve account:
+  - is not owned by klend, or has another size, discriminator, market or mint;
   - has decimals that differ from its mint's;
-  - has a zero price or zero collateral supply;
-  - has a borrow rate index below the debt's.
+  - has a zero price, zero collateral supply, or a price timestamp ahead of the clock;
+  - has a borrow rate index below the debt's;
+
+  or when the totals miss the stats with every price fresh. A deposit worth under one base unit is
+  not a leg.
+
+### Added
+
+- `gluonscan_solana::get_multiple_owned_accounts`: `get_multiple_accounts` with each account's
+  owning program (`Account { owner, data }`).
 
 ## [0.3.2] - 2026-11-22
 

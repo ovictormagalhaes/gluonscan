@@ -170,6 +170,56 @@ pub async fn get_multiple_accounts(
     rpc: &dyn ChainProvider,
     pubkeys: &[&str],
 ) -> Result<Vec<Option<Vec<u8>>>, Error> {
+    let values = multiple_account_values(rpc, pubkeys).await?;
+    values
+        .iter()
+        .zip(pubkeys)
+        .map(|(value, pubkey)| account_data(Some(value), pubkey))
+        .collect()
+}
+
+/// An account's owning program and its decoded data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// The program that owns the account (base58).
+    pub owner: String,
+    /// The account data, base64-decoded.
+    pub data: Vec<u8>,
+}
+
+/// [`get_multiple_accounts`] with each account's owning program, for a caller that must check which
+/// program wrote the data before decoding it. An existing account without an `owner` fails closed.
+pub async fn get_multiple_owned_accounts(
+    rpc: &dyn ChainProvider,
+    pubkeys: &[&str],
+) -> Result<Vec<Option<Account>>, Error> {
+    let values = multiple_account_values(rpc, pubkeys).await?;
+    values
+        .iter()
+        .zip(pubkeys)
+        .map(|(value, pubkey)| {
+            let Some(data) = account_data(Some(value), pubkey)? else {
+                return Ok(None);
+            };
+            let owner =
+                value
+                    .get("owner")
+                    .and_then(|o| o.as_str())
+                    .ok_or_else(|| Error::Integrity {
+                        message: format!("account {pubkey} has no owner"),
+                    })?;
+            Ok(Some(Account {
+                owner: owner.to_string(),
+                data,
+            }))
+        })
+        .collect()
+}
+
+async fn multiple_account_values(
+    rpc: &dyn ChainProvider,
+    pubkeys: &[&str],
+) -> Result<Vec<serde_json::Value>, Error> {
     let keys = serde_json::to_string(pubkeys).map_err(|e| Error::Permanent {
         message: format!("getMultipleAccounts pubkeys not encodable: {e}"),
     })?;
@@ -190,11 +240,7 @@ pub async fn get_multiple_accounts(
                 pubkeys.len()
             ),
         })?;
-    values
-        .iter()
-        .zip(pubkeys)
-        .map(|(value, pubkey)| account_data(Some(value), pubkey))
-        .collect()
+    Ok(values.clone())
 }
 
 fn account_data(value: Option<&serde_json::Value>, pubkey: &str) -> Result<Option<Vec<u8>>, Error> {
@@ -427,6 +473,33 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"result":{"value":[{"data":["not base64!","base64"]}]}}"#,
         );
         let err = get_multiple_accounts(&rpc, &["A1"]).await.unwrap_err();
+        assert!(matches!(err, Error::Integrity { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn owned_accounts_carry_their_program() {
+        let rpc = multiple_accounts_rpc(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":7},"value":[{"data":["AQI=","base64"],"owner":"Prog1"},null]}}"#,
+        );
+        let accounts = get_multiple_owned_accounts(&rpc, &["A1", "B2"])
+            .await
+            .unwrap();
+        assert_eq!(
+            accounts,
+            vec![
+                Some(Account {
+                    owner: "Prog1".into(),
+                    data: vec![1, 2]
+                }),
+                None
+            ]
+        );
+        let rpc = multiple_accounts_rpc(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"value":[{"data":["AQI=","base64"]}]}}"#,
+        );
+        let err = get_multiple_owned_accounts(&rpc, &["A1"])
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::Integrity { .. }), "{err:?}");
     }
 
