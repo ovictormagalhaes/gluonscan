@@ -6,10 +6,13 @@
 //! obligation's hourly `metrics/history`, which the API refreshes: underlying token amounts with
 //! interest accrued, valued at the current oracle price. The obligation account's own `state` is
 //! not used for amounts: its deposits are collateral shares, and its debt and market values are
-//! frozen at the owner's last transaction. A point older than [`MAX_POINT_AGE_SECS`], or one that
-//! predates the obligation's last on-chain update, fails the read as retryable. The health factor
-//! is derived (`borrowLiquidationLimit / borrowFactorAdjustedDebt`) since the API does not expose
-//! it directly.
+//! frozen at the owner's last transaction. When no point describes the obligation as it stands now
+//! (none yet, the newest older than [`MAX_POINT_AGE_SECS`], or one that predates the obligation's
+//! last on-chain update, as after any deposit, withdraw, borrow or repay until the next hourly
+//! point is published), the legs are computed from the account `state` and the market's reserve
+//! accounts read on-chain instead, valued at reserve prices at most [`MAX_ONCHAIN_PRICE_AGE_SECS`]
+//! old, and checked against the obligation's `refreshedStats` (see [`MAX_ONCHAIN_STATS_GAP`]). The health factor is derived
+//! (`borrowLiquidationLimit / borrowFactorAdjustedDebt`) since the API does not expose it directly.
 //!
 //! Each leg carries the reserve's instantaneous supply/borrow APY from `reserves/metrics`, plus the
 //! 24h and 7d trailing means of the reserve's hourly `metrics/history`, each emitted only when the
@@ -66,7 +69,7 @@ use gluonscan_core::{
     ProtocolAdapter, Provenance, Rate, RateBasis, RateGap, RateWindow, Rates, Reading, Source,
     Staleness, SuppliedAsset, Timestamp, Token, Wallet,
 };
-use gluonscan_solana::get_mint_decimals;
+use gluonscan_solana::{get_mint_decimals, get_multiple_owned_accounts, pubkey_str};
 use rust_decimal::Decimal;
 
 const KAMINO_API: &str = "https://api.kamino.finance";
@@ -225,7 +228,16 @@ impl ProtocolAdapter for KaminoApi {
             for ob in items {
                 // An emptied obligation stays listed but holds no legs: nothing to read live.
                 let live = if holds_legs(ob)? {
-                    latest_obligation_point(self.base(), market, ob, cx).await?
+                    match latest_obligation_point(self.base(), market, ob, cx).await? {
+                        Some(point) => {
+                            check_point_matches_account(ob, &point)?;
+                            point
+                        }
+                        None => {
+                            onchain_point(ob, market, &reserve_map, rpc, &mut decimals_cache, cx)
+                                .await?
+                        }
+                    }
                 } else {
                     serde_json::Value::Null
                 };
@@ -475,16 +487,17 @@ async fn owner_holds_obligation(
     }))
 }
 
-/// The newest point of an obligation's hourly `metrics/history`, checked to be a live reading of the
+/// The newest point of an obligation's hourly `metrics/history`, when it is a live reading of the
 /// obligation as it stands now: no older than [`MAX_POINT_AGE_SECS`], and not older than the
 /// obligation's last on-chain update (a deposit, withdraw, borrow or repay after the point would be
-/// missing from it). Both checks fail as [`Error::Transient`]: the next hourly point resolves them.
+/// missing from it). `None` when the obligation has no point yet or its newest point fails either
+/// check; the caller then reads the obligation on-chain ([`onchain_point`]).
 async fn latest_obligation_point(
     base: &str,
     market: &str,
     ob: &serde_json::Value,
     cx: &Ctx,
-) -> Result<serde_json::Value, Error> {
+) -> Result<Option<serde_json::Value>, Error> {
     let obligation = obligation_address(ob)?;
     let now = cx.clock.now().0;
     let url = format!(
@@ -502,24 +515,6 @@ async fn latest_obligation_point(
         .ok_or_else(|| Error::Integrity {
             message: format!("Kamino obligation {obligation} history has no `history` array"),
         })?;
-    let latest = points
-        .iter()
-        .filter(|p| snapshot_ts(p) > 0)
-        .max_by_key(|p| snapshot_ts(p))
-        .ok_or_else(|| Error::Transient {
-            message: format!("Kamino obligation {obligation} has no history point yet"),
-            retry_after: None,
-        })?;
-    let point_ts = snapshot_ts(latest);
-    if now - point_ts > MAX_POINT_AGE_SECS {
-        return Err(Error::Transient {
-            message: format!(
-                "Kamino obligation {obligation} newest history point is {}s old",
-                now - point_ts
-            ),
-            retry_after: None,
-        });
-    }
     let updated = ob
         .pointer("/state/lastUpdate/timestamp")
         .and_then(|v| {
@@ -531,15 +526,18 @@ async fn latest_obligation_point(
                 "Kamino obligation {obligation} has no numeric `state.lastUpdate.timestamp`"
             ),
         })?;
-    if updated > point_ts {
-        return Err(Error::Transient {
-            message: format!(
-                "Kamino obligation {obligation} changed on-chain after its newest history point"
-            ),
-            retry_after: None,
-        });
+    let Some(latest) = points
+        .iter()
+        .filter(|p| snapshot_ts(p) > 0)
+        .max_by_key(|p| snapshot_ts(p))
+    else {
+        return Ok(None);
+    };
+    let point_ts = snapshot_ts(latest);
+    if now - point_ts > MAX_POINT_AGE_SECS || updated > point_ts {
+        return Ok(None);
     }
-    Ok(latest.clone())
+    Ok(Some(latest.clone()))
 }
 
 fn obligation_address(ob: &serde_json::Value) -> Result<&str, Error> {
@@ -557,6 +555,484 @@ fn obligation_address(ob: &serde_json::Value) -> Result<&str, Error> {
         });
     }
     Ok(address)
+}
+
+/// The klend (Kamino Lending) program, which must own every reserve account read on-chain.
+const KLEND_PROGRAM: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
+/// Anchor discriminator of klend's `Reserve` account: the first 8 bytes of
+/// `sha256("account:Reserve")`.
+const RESERVE_DISCRIMINATOR: [u8; 8] = [43, 242, 204, 202, 26, 247, 59, 127];
+/// Size of a klend `Reserve` account, discriminator included. Any other size is a layout this
+/// adapter does not know, so the read fails closed instead of decoding shifted fields.
+const RESERVE_LEN: usize = 8624;
+const RESERVE_LAST_UPDATE_SLOT: usize = 16;
+const RESERVE_LENDING_MARKET: usize = 32;
+const RESERVE_LIQUIDITY_MINT: usize = 128;
+const RESERVE_AVAILABLE_AMOUNT: usize = 224;
+const RESERVE_BORROWED_AMOUNT_SF: usize = 232;
+const RESERVE_MARKET_PRICE_SF: usize = 248;
+const RESERVE_MARKET_PRICE_TS: usize = 264;
+const RESERVE_MINT_DECIMALS: usize = 272;
+const RESERVE_CUMULATIVE_BORROW_RATE: usize = 296;
+const RESERVE_PROTOCOL_FEES_SF: usize = 344;
+const RESERVE_REFERRER_FEES_SF: usize = 360;
+const RESERVE_PENDING_REFERRER_FEES_SF: usize = 376;
+const RESERVE_COLLATERAL_SUPPLY: usize = 2592;
+/// Fractional bits of klend's fixed-point values (`*_sf`, the cumulative borrow rate).
+const SF_BITS: usize = 60;
+/// Fractional digits kept in an on-chain leg's USD value.
+const ONCHAIN_USD_SCALE: u32 = 12;
+/// Largest relative gap between the USD totals of an on-chain reading and the obligation's
+/// `refreshedStats` (1%). The API values the legs at current oracle prices; the on-chain reading at
+/// each reserve's price as of its last refresh. With every price at most
+/// [`MAX_FRESH_PRICE_AGE_SECS`] old, a wider gap means the reserve accounts were not read as klend
+/// lays them out ([`Error::Integrity`]); with an older price, the market may simply have moved since
+/// that refresh, so the gap is retryable ([`Error::Transient`]).
+pub const MAX_ONCHAIN_STATS_GAP: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
+/// Oldest reserve price an on-chain reading values a leg at. A reserve's price moves only when a
+/// transaction refreshes it; one quiet for longer fails the read as retryable.
+pub const MAX_ONCHAIN_PRICE_AGE_SECS: i64 = 15 * 60;
+/// Reserve price age up to which a gap off the `refreshedStats` cannot be market movement.
+pub const MAX_FRESH_PRICE_AGE_SECS: i64 = 120;
+/// Largest difference between `refreshedStats` and the account's stored values at which the stats
+/// read as not refreshed: refreshed stats move with every price tick, stored ones only on a
+/// transaction.
+const FROZEN_STATS_TOLERANCE: Decimal = Decimal::from_parts(1, 0, 0, false, 6);
+/// How far ahead of the clock a reserve's price timestamp may sit (validator clock drift); further
+/// ahead is not a timestamp klend writes.
+const MAX_PRICE_CLOCK_SKEW_SECS: i64 = 300;
+
+/// The fields of a klend `Reserve` account an on-chain reading needs.
+struct ReserveState {
+    /// Slot of the reserve's last refresh.
+    slot: u64,
+    lending_market: String,
+    mint: String,
+    decimals: u64,
+    price_sf: U256,
+    price_ts: u64,
+    cumulative_borrow_rate: U256,
+    /// Liquidity owed to depositors, scaled by `2^SF_BITS`: available plus borrowed, net of fees.
+    total_liquidity_sf: U256,
+    collateral_supply: U256,
+}
+
+fn decode_reserve(reserve: &str, data: &[u8]) -> Result<ReserveState, Error> {
+    if data.len() != RESERVE_LEN || data[..8] != RESERVE_DISCRIMINATOR {
+        return Err(Error::Integrity {
+            message: format!(
+                "Kamino reserve {reserve} is not a klend Reserve account of the known layout ({} bytes)",
+                data.len()
+            ),
+        });
+    }
+    let int = |at: usize, len: usize| U256::from_le_slice(&data[at..at + len]);
+    let pubkey = |at: usize| {
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(&data[at..at + 32]);
+        pubkey_str(&bytes)
+    };
+    let fees = int(RESERVE_PROTOCOL_FEES_SF, 16)
+        .checked_add(int(RESERVE_REFERRER_FEES_SF, 16))
+        .and_then(|f| f.checked_add(int(RESERVE_PENDING_REFERRER_FEES_SF, 16)));
+    let total_liquidity_sf = (int(RESERVE_AVAILABLE_AMOUNT, 8) << SF_BITS)
+        .checked_add(int(RESERVE_BORROWED_AMOUNT_SF, 16))
+        .zip(fees)
+        .and_then(|(gross, fees)| gross.checked_sub(fees))
+        .ok_or_else(|| Error::Integrity {
+            message: format!("Kamino reserve {reserve} owes more fees than it holds"),
+        })?;
+    Ok(ReserveState {
+        slot: int(RESERVE_LAST_UPDATE_SLOT, 8).to::<u64>(),
+        lending_market: pubkey(RESERVE_LENDING_MARKET),
+        mint: pubkey(RESERVE_LIQUIDITY_MINT),
+        decimals: int(RESERVE_MINT_DECIMALS, 8).to::<u64>(),
+        price_sf: int(RESERVE_MARKET_PRICE_SF, 16),
+        price_ts: int(RESERVE_MARKET_PRICE_TS, 8).to::<u64>(),
+        cumulative_borrow_rate: int(RESERVE_CUMULATIVE_BORROW_RATE, 32),
+        total_liquidity_sf,
+        collateral_supply: int(RESERVE_COLLATERAL_SUPPLY, 8),
+    })
+}
+
+/// A live reading of an obligation built from the chain, in the shape of a `metrics/history` point,
+/// for when no point describes the obligation as it stands now (a transaction after the newest
+/// point, or no recent point). Each leg starts from the account `state`: a deposit's collateral
+/// shares convert to underlying at the reserve's exchange rate (its liquidity net of fees over its
+/// collateral supply); a borrow grows by the reserve's cumulative borrow rate over the one stored
+/// with it. Both are valued at the reserve's oracle price as of its last refresh, all from one
+/// `getMultipleAccounts` read of the reserves. Fractions of a base unit are dropped, as for a
+/// history point, and a deposit worth less than one base unit is not a leg. The health factor comes
+/// from the obligation's own `refreshedStats`, which the API refreshes on every request; the legs'
+/// USD totals must agree with them within [`MAX_ONCHAIN_STATS_GAP`].
+///
+/// Retryable ([`Error::Transient`]): a reserve refreshed before the obligation's last update (the
+/// RPC node is behind the API's), a reserve price older than [`MAX_ONCHAIN_PRICE_AGE_SECS`],
+/// `refreshedStats` that are still the account's frozen values, or totals off them while a price is
+/// older than [`MAX_FRESH_PRICE_AGE_SECS`]. [`Error::Integrity`]: a reserve account not owned by
+/// klend, of another size, discriminator, market or mint, with decimals off its mint's, a zero price
+/// or collateral supply, a price timestamp ahead of the clock, a borrow rate below the one stored
+/// with the debt, or totals off fresh-priced `refreshedStats`.
+async fn onchain_point(
+    ob: &serde_json::Value,
+    market: &str,
+    reserves: &HashMap<String, ReserveMeta>,
+    rpc: &dyn ChainProvider,
+    decimals_cache: &mut HashMap<String, u8>,
+    cx: &Ctx,
+) -> Result<serde_json::Value, Error> {
+    let obligation = obligation_address(ob)?;
+    let deposits = state_deposits(ob, obligation)?;
+    let borrows = state_borrows(ob, obligation)?;
+
+    let keys: Vec<&str> = deposits
+        .iter()
+        .map(|(r, _)| *r)
+        .chain(borrows.iter().map(|(r, _, _)| *r))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let obligation_slot = ob
+        .pointer("/state/lastUpdate/slot")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .ok_or_else(|| Error::Integrity {
+            message: format!(
+                "Kamino obligation {obligation} has no numeric `state.lastUpdate.slot`"
+            ),
+        })?;
+    let accounts = get_multiple_owned_accounts(rpc, &keys).await?;
+    let now = cx.clock.now().0;
+    let mut all_prices_fresh = true;
+    let mut states = HashMap::with_capacity(keys.len());
+    for (reserve, account) in keys.iter().zip(accounts) {
+        let account = account.ok_or_else(|| Error::Integrity {
+            message: format!("Kamino reserve account {reserve} does not exist"),
+        })?;
+        if account.owner != KLEND_PROGRAM {
+            return Err(Error::Integrity {
+                message: format!(
+                    "Kamino reserve account {reserve} is owned by {}, not klend",
+                    account.owner
+                ),
+            });
+        }
+        let state = decode_reserve(reserve, &account.data)?;
+        // Every transaction on the obligation refreshes its reserves first, so a reserve last
+        // refreshed before the obligation was read from a node that has not seen that transaction.
+        if state.slot < obligation_slot {
+            return Err(Error::Transient {
+                message: format!(
+                    "Kamino reserve {reserve} read at slot {} predates obligation {obligation}'s last update at slot {obligation_slot}",
+                    state.slot
+                ),
+                retry_after: None,
+            });
+        }
+        let mint = reserves
+            .get(*reserve)
+            .map(|m| m.mint.as_str())
+            .unwrap_or_default();
+        if state.lending_market != market || state.mint != mint {
+            return Err(Error::Integrity {
+                message: format!(
+                    "Kamino reserve account {reserve} belongs to market {} and mint {}, not {market} and {mint:?}",
+                    state.lending_market, state.mint
+                ),
+            });
+        }
+        let decimals = match decimals_cache.get(mint) {
+            Some(d) => *d,
+            None => {
+                let d = get_mint_decimals(rpc, mint).await?;
+                decimals_cache.insert(mint.to_string(), d);
+                d
+            }
+        };
+        if state.decimals != u64::from(decimals) {
+            return Err(Error::Integrity {
+                message: format!(
+                    "Kamino reserve {reserve} records {} decimals for mint {mint}, which has {decimals}",
+                    state.decimals
+                ),
+            });
+        }
+        if state.price_sf.is_zero() || state.collateral_supply.is_zero() {
+            return Err(Error::Integrity {
+                message: format!("Kamino reserve {reserve} has a zero price or collateral supply"),
+            });
+        }
+        let price_age = i64::try_from(state.price_ts)
+            .ok()
+            .map(|ts| now.saturating_sub(ts))
+            .filter(|age| *age >= -MAX_PRICE_CLOCK_SKEW_SECS)
+            .ok_or_else(|| Error::Integrity {
+                message: format!(
+                    "Kamino reserve {reserve} price timestamp {} is ahead of the clock",
+                    state.price_ts
+                ),
+            })?;
+        if price_age > MAX_ONCHAIN_PRICE_AGE_SECS {
+            return Err(Error::Transient {
+                message: format!("Kamino reserve {reserve} oracle price is {price_age}s old"),
+                retry_after: None,
+            });
+        }
+        all_prices_fresh &= price_age <= MAX_FRESH_PRICE_AGE_SECS;
+        states.insert(*reserve, state);
+    }
+
+    let mut supplied_usd = Decimal::ZERO;
+    let mut deposit_legs = Vec::with_capacity(deposits.len());
+    for (reserve, shares) in &deposits {
+        let state = &states[reserve];
+        let raw = mul_div(
+            *shares,
+            state.total_liquidity_sf,
+            widen(state.collateral_supply) << SF_BITS,
+        )
+        .ok_or_else(|| overflow(reserve))?;
+        if raw.is_zero() {
+            continue;
+        }
+        let usd = leg_usd(raw, state).ok_or_else(|| overflow(reserve))?;
+        supplied_usd += usd;
+        deposit_legs.push(serde_json::json!({
+            "reserve": reserve,
+            "amount": raw.to_string(),
+            "marketValueRefreshed": usd.to_string(),
+        }));
+    }
+
+    let mut borrowed_usd = Decimal::ZERO;
+    let mut borrow_legs = Vec::with_capacity(borrows.len());
+    for (reserve, borrowed_sf, stored_rate) in &borrows {
+        let state = &states[reserve];
+        if state.cumulative_borrow_rate < *stored_rate {
+            return Err(Error::Integrity {
+                message: format!(
+                    "Kamino reserve {reserve} borrow rate index is below the one stored with obligation {obligation}'s debt"
+                ),
+            });
+        }
+        let raw = mul_div(
+            *borrowed_sf,
+            state.cumulative_borrow_rate,
+            widen(*stored_rate) << SF_BITS,
+        )
+        .ok_or_else(|| overflow(reserve))?;
+        let usd = leg_usd(raw, state).ok_or_else(|| overflow(reserve))?;
+        borrowed_usd += usd;
+        borrow_legs.push(serde_json::json!({
+            "reserve": reserve,
+            "amount": raw.to_string(),
+            "marketValueRefreshed": usd.to_string(),
+        }));
+    }
+
+    let stats = ob.get("refreshedStats").ok_or_else(|| Error::Integrity {
+        message: format!("Kamino obligation {obligation} has no `refreshedStats`"),
+    })?;
+    let mut totals = Vec::with_capacity(2);
+    let mut frozen = true;
+    for (side, ours, field, stored_field) in [
+        (
+            "deposits",
+            supplied_usd,
+            "userTotalDeposit",
+            "/state/depositedValueSf",
+        ),
+        (
+            "borrows",
+            borrowed_usd,
+            "userTotalBorrow",
+            "/state/borrowedAssetsMarketValueSf",
+        ),
+    ] {
+        let api = decimal_at(stats, &format!("/{field}")).ok_or_else(|| Error::Integrity {
+            message: format!(
+                "Kamino obligation {obligation} has no numeric `refreshedStats.{field}`"
+            ),
+        })?;
+        let stored =
+            sf_usd(state_int(ob, stored_field, obligation)?).ok_or_else(|| overflow(obligation))?;
+        frozen &= (api - stored).abs() <= FROZEN_STATS_TOLERANCE;
+        totals.push((side, ours, api));
+    }
+    // Stats equal to the values the program stored at the last transaction were not refreshed, so
+    // their health factor would describe that moment, not this one. Checked before the totals: such
+    // stats also miss the legs once the market has moved, which is no misread of the accounts.
+    if frozen && !supplied_usd.is_zero() {
+        return Err(Error::Transient {
+            message: format!(
+                "Kamino obligation {obligation} refreshedStats are the account's values as of its last update"
+            ),
+            retry_after: None,
+        });
+    }
+    for (side, ours, api) in totals {
+        if !within_stats_gap(ours, api) {
+            let message = format!(
+                "Kamino obligation {obligation} on-chain {side} total ${ours} is off its refreshedStats ${api}"
+            );
+            return Err(if all_prices_fresh {
+                Error::Integrity { message }
+            } else {
+                Error::Transient {
+                    message,
+                    retry_after: None,
+                }
+            });
+        }
+    }
+
+    Ok(serde_json::json!({
+        "refreshedStats": stats,
+        "deposits": deposit_legs,
+        "borrows": borrow_legs,
+    }))
+}
+
+/// Deposits held in the account `state`: reserve and collateral shares, zeroed slots skipped.
+fn state_deposits<'a>(
+    ob: &'a serde_json::Value,
+    obligation: &str,
+) -> Result<Vec<(&'a str, U256)>, Error> {
+    let mut legs = Vec::new();
+    for leg in ob
+        .pointer("/state/deposits")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let shares = state_int(leg, "/depositedAmount", obligation)?;
+        if shares.is_zero() {
+            continue;
+        }
+        legs.push((state_str(leg, "/depositReserve", obligation)?, shares));
+    }
+    Ok(legs)
+}
+
+/// Borrows held in the account `state`: reserve, scaled debt and the cumulative borrow rate it was
+/// last accrued at. Debt under one base unit is skipped, as [`state_reserves`] skips it.
+fn state_borrows<'a>(
+    ob: &'a serde_json::Value,
+    obligation: &str,
+) -> Result<Vec<(&'a str, U256, U256)>, Error> {
+    let mut legs = Vec::new();
+    for leg in ob
+        .pointer("/state/borrows")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let borrowed_sf = state_int(leg, "/borrowedAmountSf", obligation)?;
+        if borrowed_sf < U256::from(1u64) << SF_BITS {
+            continue;
+        }
+        let limbs = leg
+            .pointer("/cumulativeBorrowRateBsf/value")
+            .and_then(|v| v.as_array())
+            .filter(|v| v.len() == 4)
+            .and_then(|v| {
+                v.iter()
+                    .map(|l| l.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    .collect::<Option<Vec<u64>>>()
+            })
+            .ok_or_else(|| Error::Integrity {
+                message: format!(
+                    "Kamino obligation {obligation} borrow has no `cumulativeBorrowRateBsf` of 4 limbs"
+                ),
+            })?;
+        let rate = U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]);
+        if rate.is_zero() {
+            return Err(Error::Integrity {
+                message: format!(
+                    "Kamino obligation {obligation} borrow has a zero borrow rate index"
+                ),
+            });
+        }
+        legs.push((
+            state_str(leg, "/borrowReserve", obligation)?,
+            borrowed_sf,
+            rate,
+        ));
+    }
+    Ok(legs)
+}
+
+fn state_int(leg: &serde_json::Value, pointer: &str, obligation: &str) -> Result<U256, Error> {
+    leg.pointer(pointer)
+        .and_then(|v| v.as_str())
+        .and_then(|s| U256::from_str(s).ok())
+        .ok_or_else(|| Error::Integrity {
+            message: format!("Kamino obligation {obligation} leg has no numeric `{pointer}`"),
+        })
+}
+
+fn state_str<'a>(
+    leg: &'a serde_json::Value,
+    pointer: &str,
+    obligation: &str,
+) -> Result<&'a str, Error> {
+    leg.pointer(pointer)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Error::Integrity {
+            message: format!("Kamino obligation {obligation} leg has no `{pointer}`"),
+        })
+}
+
+/// `a * b / denominator` in 512 bits, `None` on a zero denominator or a quotient over 256 bits.
+fn mul_div(a: U256, b: U256, denominator: U512) -> Option<U256> {
+    let quotient = widen(a).checked_mul(widen(b))?.checked_div(denominator)?;
+    let limbs = quotient.as_limbs();
+    limbs[4..]
+        .iter()
+        .all(|l| *l == 0)
+        .then(|| U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]))
+}
+
+/// USD value of `raw` base units at the reserve's oracle price, to [`ONCHAIN_USD_SCALE`] digits.
+fn leg_usd(raw: U256, state: &ReserveState) -> Option<Decimal> {
+    let unit = U256::from(10u64)
+        .checked_pow(U256::from(state.decimals))?
+        .checked_mul(U256::from(1u64) << SF_BITS)?;
+    let scaled = mul_div(
+        raw,
+        state
+            .price_sf
+            .checked_mul(U256::from(10u64).pow(U256::from(ONCHAIN_USD_SCALE)))?,
+        widen(unit),
+    )?;
+    let mantissa = i128::try_from(u128::try_from(scaled).ok()?).ok()?;
+    Decimal::try_from_i128_with_scale(mantissa, ONCHAIN_USD_SCALE).ok()
+}
+
+/// A klend `_sf` USD value (`2^SF_BITS` scaled) as a [`Decimal`] of [`ONCHAIN_USD_SCALE`] digits.
+fn sf_usd(sf: U256) -> Option<Decimal> {
+    let scaled = mul_div(
+        sf,
+        U256::from(10u64).pow(U256::from(ONCHAIN_USD_SCALE)),
+        widen(U256::from(1u64) << SF_BITS),
+    )?;
+    let mantissa = i128::try_from(u128::try_from(scaled).ok()?).ok()?;
+    Decimal::try_from_i128_with_scale(mantissa, ONCHAIN_USD_SCALE).ok()
+}
+
+fn overflow(reserve: &str) -> Error {
+    Error::Integrity {
+        message: format!("Kamino reserve {reserve} leg overflows"),
+    }
+}
+
+/// Whether an on-chain USD total agrees with the API's: within [`MAX_ONCHAIN_STATS_GAP`] of the
+/// larger, or a cent apart (an obligation holding only dust).
+fn within_stats_gap(ours: Decimal, api: Decimal) -> bool {
+    let gap = (ours - api).abs();
+    gap <= MAX_ONCHAIN_STATS_GAP * ours.max(api) || gap <= Decimal::new(1, 2)
 }
 
 /// Trailing supply and borrow rates of one reserve.
@@ -1025,20 +1501,6 @@ async fn parse_obligation(
         _ => None,
     };
 
-    // The live point and the account must hold the same reserves; a leg present on one side only
-    // means the point does not describe this obligation.
-    for side in ["deposits", "borrows"] {
-        let held = state_reserves(ob, side);
-        let seen = live_reserves(live, side);
-        if held != seen {
-            return Err(Error::Integrity {
-                message: format!(
-                    "Kamino obligation {obligation} {side} differ between the account {held:?} and its newest history point {seen:?}"
-                ),
-            });
-        }
-    }
-
     let mut supplied = Vec::new();
     for dep in live_legs(live, "deposits") {
         let Some((raw, reserve, usd)) = live_leg(dep)? else {
@@ -1085,6 +1547,27 @@ fn live_legs<'a>(
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
+}
+
+/// A history point and the account must hold the same reserves; a leg present on one side only means
+/// the point does not describe this obligation.
+fn check_point_matches_account(
+    ob: &serde_json::Value,
+    point: &serde_json::Value,
+) -> Result<(), Error> {
+    let obligation = obligation_address(ob)?;
+    for side in ["deposits", "borrows"] {
+        let held = state_reserves(ob, side);
+        let seen = live_reserves(point, side);
+        if held != seen {
+            return Err(Error::Integrity {
+                message: format!(
+                    "Kamino obligation {obligation} {side} differ between the account {held:?} and its newest history point {seen:?}"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Reserves with a non-zero leg in the newest history point.
@@ -1547,5 +2030,85 @@ mod tests {
         assert_eq!(MAX_ACCRUAL_GAP_SECS, 2 * 86_400);
         assert_eq!(HISTORY_SETTLE_SECS, 4 * 3_600);
         assert_eq!(HISTORY_STALL_SECS, 2 * 86_400);
+    }
+
+    fn live_usdc_reserve() -> Vec<u8> {
+        use base64::Engine;
+        let b64 = include_str!("../tests/fixtures/klend_reserve_usdc_main.b64");
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .unwrap()
+    }
+
+    #[test]
+    fn decodes_a_live_klend_reserve_account() {
+        // The Main market's USDC reserve as read on-chain at slot 477647384.
+        let state = decode_reserve(
+            "D6q6wuQSrifJKZYpR1M8R4YawnLDtDsMmWM1NbBmgJ59",
+            &live_usdc_reserve(),
+        )
+        .unwrap();
+        assert_eq!(state.lending_market, MARKETS[0]);
+        assert_eq!(state.mint, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        assert_eq!(state.decimals, 6);
+        assert_eq!(state.price_sf, U256::from(1_152_653_404_240_165_699u128));
+        assert_eq!(state.price_ts, 1_796_445_931);
+        assert_eq!(
+            state.cumulative_borrow_rate,
+            U256::from(1_515_655_842_307_919_123u128)
+        );
+        assert_eq!(
+            state.total_liquidity_sf,
+            U256::from_str("179571981599794798762344694927187").unwrap()
+        );
+        assert_eq!(state.collateral_supply, U256::from(128_394_124_434_763u64));
+        // 100,000 collateral shares are 121,309.19 USDC: the exchange rate of 0.82434 shares per
+        // USDC the API's reserve history reported for the same hour.
+        let liquidity = mul_div(
+            U256::from(100_000_000_000u64),
+            state.total_liquidity_sf,
+            widen(state.collateral_supply) << SF_BITS,
+        )
+        .unwrap();
+        assert_eq!(liquidity, U256::from(121_309_185_089u64));
+        assert_eq!(
+            leg_usd(U256::from(1_000_000u64), &state),
+            Some(Decimal::from_str_exact("0.999767459999").unwrap())
+        );
+    }
+
+    #[test]
+    fn a_reserve_account_of_another_layout_is_refused() {
+        let data = live_usdc_reserve();
+        let mut foreign = data.clone();
+        foreign[7] ^= 1;
+        for bytes in [&data[..RESERVE_LEN - 8], &foreign[..]] {
+            let err = decode_reserve("r", bytes).err().unwrap();
+            assert!(
+                matches!(&err, Error::Integrity { message } if message.contains("known layout")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mul_div_refuses_a_zero_denominator_and_a_quotient_over_256_bits() {
+        assert_eq!(
+            mul_div(U256::from(6u64), U256::from(7u64), U512::from(4u64)),
+            Some(U256::from(10u64))
+        );
+        assert_eq!(
+            mul_div(U256::from(6u64), U256::from(7u64), U512::ZERO),
+            None
+        );
+        assert_eq!(mul_div(U256::MAX, U256::from(2u64), U512::from(1u64)), None);
+    }
+
+    #[test]
+    fn stats_gap_is_one_percent_of_the_larger_total_or_a_cent() {
+        assert!(within_stats_gap(d("99"), d("100")));
+        assert!(!within_stats_gap(d("98.99"), d("100")));
+        assert!(within_stats_gap(d("0.01"), d("0")));
+        assert!(!within_stats_gap(d("0.02"), d("0")));
     }
 }

@@ -8,6 +8,45 @@ lockstep: one version, one tag, all crates.
 
 ## [Unreleased]
 
+## [0.3.3-beta.1] - 2026-12-05
+
+### Fixed
+
+- **A Kamino obligation reads right after a transaction.** The legs come from the newest point of
+  the obligation's hourly `metrics/history`, which the API publishes about an hour late. After a
+  deposit, withdraw, borrow or repay, that point predates the change, so the read failed as
+  retryable for one to two hours. The same happened to an obligation with no point yet or whose
+  newest point was over 4h old. In those cases the legs are now computed from the account `state`
+  and the market's reserve accounts, read in one `getMultipleAccounts` call:
+  - a deposit's collateral shares convert to underlying at the reserve's exchange rate;
+  - a borrow grows by the reserve's cumulative borrow rate over the rate stored with it;
+  - both are valued at the reserve's oracle price.
+
+  The health factor comes from the obligation's `refreshedStats`, which the API refreshes on every
+  request. The legs' USD totals must match those stats within `MAX_ONCHAIN_STATS_GAP` (1%).
+
+  The read fails as retryable when:
+  - a reserve was refreshed before the obligation's last update (the RPC node lags the API);
+  - a reserve price is older than `MAX_ONCHAIN_PRICE_AGE_SECS` (15 min);
+  - the `refreshedStats` equal the values the account stored at its last update;
+  - the totals miss the stats while a price is older than `MAX_FRESH_PRICE_AGE_SECS` (120s), since
+    the market may have moved after that price.
+
+  It fails as `Integrity` when a reserve account:
+  - does not exist, is not owned by klend, or has another size, discriminator, market or mint;
+  - has decimals that differ from its mint's;
+  - has a zero price, zero collateral supply, or a price timestamp ahead of the clock;
+  - holds less liquidity than its fees, or has a borrow rate index below the debt's;
+
+  when the account `state` misses a leg's reserve, amount or 4-limb non-zero borrow rate index, or
+  the obligation has no `refreshedStats`; or when the totals miss the stats with every price fresh. A deposit worth under one base unit is
+  not a leg.
+
+### Added
+
+- `gluonscan_solana::get_multiple_owned_accounts`: `get_multiple_accounts` with each account's
+  owning program (`Account { owner, data }`).
+
 ## [0.3.2] - 2026-11-22
 
 Stable release of the 0.3.2 line; the API is the 0.3.2-beta.1 surface, unchanged. Hyperliquid

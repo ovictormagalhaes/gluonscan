@@ -11,8 +11,8 @@ use gluonscan_core::{
     RateGap, RateWindow, Rates, Source, Timestamp, Wallet,
 };
 use gluonscan_kamino::{
-    KaminoApi, HISTORY_DAY_SECS, HISTORY_SETTLE_SECS, HISTORY_STALL_SECS, MAX_RATE_POINT_AGE_SECS,
-    RATE_HISTORY_ATTEMPTS,
+    KaminoApi, HISTORY_DAY_SECS, HISTORY_SETTLE_SECS, HISTORY_STALL_SECS, MAX_FRESH_PRICE_AGE_SECS,
+    MAX_ONCHAIN_PRICE_AGE_SECS, MAX_RATE_POINT_AGE_SECS, RATE_HISTORY_ATTEMPTS,
 };
 use gluonscan_testing::{Match, MockChainProvider, MockClock, MockHttp};
 use rust_decimal::Decimal;
@@ -21,19 +21,22 @@ const MAIN_MARKET: &str = "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF";
 const WALLET: &str = "So11111111111111111111111111111111111111112";
 
 // The account `state` as the API returns it: 5 collateral shares of SOL and 200 USDC of debt, both
-// frozen at the owner's last transaction (lastUpdate = NOW - 2 days). Unused slots are zeroed.
+// frozen at the owner's last transaction (lastUpdate = NOW - 2 days). Unused slots are zeroed. Its
+// `refreshedStats` are refreshed on every request, so their USD totals are today's.
 const NOW: i64 = 1_800_000_000;
 const OBLIGATIONS: &str = r#"[{
   "obligationAddress":"ob1",
   "deposits":{},
   "borrows":{},
   "state":{
-    "lastUpdate":{"timestamp":1799827200},
+    "lastUpdate":{"timestamp":1799827200,"slot":"1000"},
+    "depositedValueSf":"864691128455135232000",
+    "borrowedAssetsMarketValueSf":"230584300921369395200",
     "deposits":[{"depositReserve":"RES_SOL","depositedAmount":"5000000000","marketValueSf":"864691128455135232000"},
                 {"depositReserve":"11111111111111111111111111111111","depositedAmount":"0","marketValueSf":"0"}],
-    "borrows":[{"borrowReserve":"RES_USDC","borrowedAmountSf":"230584300921369395200000000","marketValueSf":"230584300921369395200"}]
+    "borrows":[{"borrowReserve":"RES_USDC","borrowedAmountSf":"230584300921369395200000000","cumulativeBorrowRateBsf":{"value":["1000000","0","0","0"]},"marketValueSf":"230584300921369395200"}]
   },
-  "refreshedStats":{"borrowLiquidationLimit":"370","userTotalBorrowBorrowFactorAdjusted":"200","netAccountValue":"550"}
+  "refreshedStats":{"borrowLiquidationLimit":"370","userTotalBorrowBorrowFactorAdjusted":"200","netAccountValue":"550","userTotalDeposit":"781.25","userTotalBorrow":"200.45"}
 }]"#;
 
 const RESERVES: &str = r#"[
@@ -202,7 +205,7 @@ const OBLIGATIONS_DEBT_NO_HF: &str = r#"[{
   "state":{
     "lastUpdate":{"timestamp":1799827200},
     "deposits":[{"depositReserve":"RES_SOL","depositedAmount":"5000000000","marketValueSf":"864691128455135232000"}],
-    "borrows":[{"borrowReserve":"RES_USDC","borrowedAmountSf":"230584300921369395200000000","marketValueSf":"230584300921369395200"}]
+    "borrows":[{"borrowReserve":"RES_USDC","borrowedAmountSf":"230584300921369395200000000","cumulativeBorrowRateBsf":{"value":["1000000","0","0","0"]},"marketValueSf":"230584300921369395200"}]
   }
 }]"#;
 
@@ -1253,27 +1256,32 @@ async fn ownership_read_failure_is_retryable_never_ok() {
 }
 
 #[tokio::test]
-async fn stale_history_point_fails_retryable() {
-    // Newest point 4.5h old: the API stopped refreshing this obligation, so there is no live reading.
-    let err = read_err(&ctx_with(OBLIGATIONS, &live_point("2027-01-15T03:30:00Z"))).await;
-    assert!(
-        matches!(&err, Error::Transient { message, .. } if message.contains("old")),
-        "expected Transient(old), got {err:?}"
+async fn stale_history_point_reads_the_obligation_on_chain() {
+    // Newest point 4.5h old: the API stopped refreshing this obligation, so the chain is read.
+    let (rpc, cx) = onchain_ctx(
+        OBLIGATIONS,
+        &live_point("2027-01-15T03:30:00Z"),
+        &onchain_reserves(),
     );
-    assert!(err.is_retryable());
+    assert_onchain_legs(&read_lending(&cx).await);
+    assert_eq!(multiple_accounts_calls(&rpc), 1);
 }
 
 #[tokio::test]
-async fn transaction_after_newest_point_fails_retryable() {
+async fn transaction_after_newest_point_reads_the_obligation_on_chain() {
     // The owner transacted after the newest point (lastUpdate = NOW - 10 min), so the point misses
-    // that deposit, withdraw, borrow or repay.
-    let moved = OBLIGATIONS.replace("1799827200", "1799999400");
-    let err = read_err(&ctx_with(&moved, &live_point(LIVE_TS))).await;
-    assert!(
-        matches!(&err, Error::Transient { message, .. } if message.contains("after its newest history point")),
-        "expected Transient(after point), got {err:?}"
-    );
-    assert!(err.is_retryable());
+    // that deposit, withdraw, borrow or repay: the legs come from the account and its reserves.
+    let (rpc, cx) = onchain_ctx(&moved(), &live_point(LIVE_TS), &onchain_reserves());
+    let p = read_lending(&cx).await;
+    assert_onchain_legs(&p);
+    // Every reserve in one call, so all come from the same slot.
+    let calls = rpc.calls();
+    let batch: Vec<_> = calls
+        .iter()
+        .filter(|(m, _)| m == "getMultipleAccounts")
+        .collect();
+    assert_eq!(batch.len(), 1);
+    assert!(batch[0].1.contains(SOL_RESERVE) && batch[0].1.contains(USDC_RESERVE));
 }
 
 #[tokio::test]
@@ -1289,13 +1297,10 @@ async fn reserve_mismatch_between_account_and_point_fails_closed() {
 }
 
 #[tokio::test]
-async fn obligation_without_history_points_fails_retryable() {
-    let err = read_err(&ctx_with(OBLIGATIONS, r#"{"history":[]}"#)).await;
-    assert!(
-        matches!(&err, Error::Transient { message, .. } if message.contains("no history point")),
-        "expected Transient(no point), got {err:?}"
-    );
-    assert!(err.is_retryable());
+async fn obligation_without_history_points_reads_the_obligation_on_chain() {
+    // A new obligation has no point until the API publishes its first hour.
+    let (_, cx) = onchain_ctx(OBLIGATIONS, r#"{"history":[]}"#, &onchain_reserves());
+    assert_onchain_legs(&read_lending(&cx).await);
 }
 
 #[tokio::test]
@@ -1307,24 +1312,35 @@ async fn history_without_array_fails_closed() {
 #[tokio::test]
 async fn point_exactly_max_age_is_accepted_and_one_second_more_is_not() {
     // NOW is 08:00:00; a point at 04:00:00 is exactly MAX_POINT_AGE_SECS old.
-    let at_limit = ctx_with(OBLIGATIONS, &live_point("2027-01-15T04:00:00Z"));
-    let _live = KaminoApi::new()
-        .read(
-            &Wallet::Solana(WALLET.to_string()),
-            Chain::Solana,
-            Detail::Full,
-            &at_limit,
-        )
-        .await
-        .expect("a point exactly at the age limit is live");
-    let err = read_err(&ctx_with(OBLIGATIONS, &live_point("2027-01-15T03:59:59Z"))).await;
-    assert!(matches!(err, Error::Transient { .. }), "got {err:?}");
+    let (rpc, at_limit) = onchain_ctx(
+        OBLIGATIONS,
+        &live_point("2027-01-15T04:00:00Z"),
+        &onchain_reserves(),
+    );
+    let p = read_lending(&at_limit).await;
+    assert_eq!(
+        p.health_factor,
+        Some(Decimal::from_str_exact("1.9").unwrap()),
+        "from the point"
+    );
+    assert_eq!(multiple_accounts_calls(&rpc), 0);
+
+    let (rpc, aged) = onchain_ctx(
+        OBLIGATIONS,
+        &live_point("2027-01-15T03:59:59Z"),
+        &onchain_reserves(),
+    );
+    assert_onchain_legs(&read_lending(&aged).await);
+    assert_eq!(multiple_accounts_calls(&rpc), 1);
 }
 
 #[tokio::test]
 async fn missing_last_update_fails_closed() {
     // Without the account's last update the "transacted after the point" check cannot run.
-    let no_update = OBLIGATIONS.replace(r#""lastUpdate":{"timestamp":1799827200},"#, "");
+    let no_update = OBLIGATIONS.replace(
+        r#""lastUpdate":{"timestamp":1799827200,"slot":"1000"},"#,
+        "",
+    );
     let err = read_err(&ctx_with(&no_update, &live_point(LIVE_TS))).await;
     assert!(
         matches!(&err, Error::Integrity { message } if message.contains("lastUpdate")),
@@ -1788,4 +1804,583 @@ async fn sparse_rate_history_omits_the_uncovered_window_only() {
         "an uncovered window is omitted, never filled from another"
     );
     assert_eq!(usdc.gaps(), &[(W168, RateGap::InsufficientCoverage)]);
+}
+
+// On-chain reading: when no history point describes the obligation as it stands now, the legs come
+// from the account `state` and the market's reserve accounts.
+
+const SOL_MINT: &str = "So11111111111111111111111111111111111111112";
+const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const OTHER_MINT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+const RESERVE_DISCRIMINATOR: [u8; 8] = [43, 242, 204, 202, 26, 247, 59, 127];
+const SF: u128 = 1 << 60;
+
+const KLEND: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
+
+/// A klend `Reserve` account with only the fields the reading decodes set.
+#[derive(Clone)]
+struct ReserveFixture {
+    owner: &'static str,
+    slot: u64,
+    market: &'static str,
+    mint: &'static str,
+    decimals: u64,
+    available: u64,
+    borrowed_sf: u128,
+    price_sf: u128,
+    price_ts: u64,
+    cumulative_borrow_rate: u64,
+    protocol_fees_sf: u128,
+    collateral_supply: u64,
+    len: usize,
+}
+
+impl ReserveFixture {
+    fn bytes(&self) -> Vec<u8> {
+        let mut d = vec![0u8; self.len];
+        d[..8].copy_from_slice(&RESERVE_DISCRIMINATOR);
+        d[16..24].copy_from_slice(&self.slot.to_le_bytes());
+        d[32..64].copy_from_slice(&gluonscan_solana::pubkey_bytes(self.market).unwrap());
+        d[128..160].copy_from_slice(&gluonscan_solana::pubkey_bytes(self.mint).unwrap());
+        d[224..232].copy_from_slice(&self.available.to_le_bytes());
+        d[232..248].copy_from_slice(&self.borrowed_sf.to_le_bytes());
+        d[248..264].copy_from_slice(&self.price_sf.to_le_bytes());
+        d[264..272].copy_from_slice(&self.price_ts.to_le_bytes());
+        d[272..280].copy_from_slice(&self.decimals.to_le_bytes());
+        d[296..304].copy_from_slice(&self.cumulative_borrow_rate.to_le_bytes());
+        d[344..360].copy_from_slice(&self.protocol_fees_sf.to_le_bytes());
+        d[2592..2600].copy_from_slice(&self.collateral_supply.to_le_bytes());
+        d
+    }
+}
+
+/// The SOL reserve owes depositors 1,000.25 SOL (900 available + 100.5 borrowed - 0.25 fees) against
+/// 960.24 collateral shares, so 5 shares are 5.208333333 SOL, at $150. The USDC reserve's borrow
+/// rate index is 1.00225x the one stored with the debt, so 200 USDC owed is 200.45, at $1.
+fn onchain_reserves() -> [ReserveFixture; 2] {
+    let sol = ReserveFixture {
+        owner: KLEND,
+        slot: 1000,
+        market: MAIN_MARKET,
+        mint: SOL_MINT,
+        decimals: 9,
+        available: 900_000_000_000,
+        borrowed_sf: 100_500_000_000 * SF,
+        price_sf: 150 * SF,
+        price_ts: (NOW - 60) as u64,
+        cumulative_borrow_rate: 1,
+        protocol_fees_sf: 250_000_000 * SF,
+        collateral_supply: 960_240_000_000,
+        len: 8624,
+    };
+    let usdc = ReserveFixture {
+        mint: USDC_MINT,
+        decimals: 6,
+        available: 1_000_000_000,
+        borrowed_sf: 0,
+        price_sf: SF,
+        cumulative_borrow_rate: 1_002_250,
+        protocol_fees_sf: 0,
+        collateral_supply: 1_000_000_000,
+        ..sol.clone()
+    };
+    [sol, usdc]
+}
+
+/// [`OBLIGATIONS`] after a transaction 10 minutes ago, newer than every history point.
+fn moved() -> String {
+    OBLIGATIONS.replace("1799827200", "1799999400")
+}
+
+fn with_mints(s: &str) -> String {
+    base58_reserves(s)
+        .replace("MINT_SOL", SOL_MINT)
+        .replace("MINT_USDC", USDC_MINT)
+}
+
+fn account_json(bytes: &[u8]) -> String {
+    owned_account_json(bytes, KLEND)
+}
+
+fn owned_account_json(bytes: &[u8], owner: &str) -> String {
+    format!(
+        r#"{{"data":["{}","base64"],"owner":"{owner}"}}"#,
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+/// A read over base58 reserves and real mints, the reserve accounts served on-chain in the order the
+/// read requests them (SOL, then USDC).
+fn onchain_ctx(
+    obligations: &str,
+    history: &str,
+    reserves: &[ReserveFixture],
+) -> (Arc<MockChainProvider>, Ctx) {
+    let values: Vec<String> = reserves
+        .iter()
+        .map(|r| owned_account_json(&r.bytes(), r.owner))
+        .collect();
+    onchain_ctx_with(obligations, history, &format!("[{}]", values.join(",")))
+}
+
+fn onchain_ctx_with(
+    obligations: &str,
+    history: &str,
+    accounts: &str,
+) -> (Arc<MockChainProvider>, Ctx) {
+    let http = MockHttp::new()
+        .on(
+            Match::primary_contains("/metrics/history"),
+            with_mints(history),
+        )
+        .on(
+            Match::primary_contains("/reserves/metrics"),
+            with_mints(RESERVES),
+        )
+        .on(
+            Match::primary_contains(MAIN_MARKET),
+            with_mints(obligations),
+        )
+        .on(Match::primary_contains("kamino-market"), "[]");
+    let rpc = Arc::new(
+        MockChainProvider::new()
+            .on(
+                Match::method("getMultipleAccounts"),
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"context":{{"slot":1}},"value":{accounts}}}}}"#
+                ),
+            )
+            .on(Match::body_contains(SOL_MINT), mint_account(9))
+            .on(Match::body_contains(USDC_MINT), mint_account(6)),
+    );
+    let cx = Ctx::new(Arc::new(http), Arc::new(MockClock(NOW))).with_rpc(rpc.clone());
+    (rpc, cx)
+}
+
+fn multiple_accounts_calls(rpc: &MockChainProvider) -> usize {
+    rpc.calls()
+        .iter()
+        .filter(|(m, _)| m == "getMultipleAccounts")
+        .count()
+}
+
+fn assert_onchain_legs(p: &gluonscan_core::LendingPosition) {
+    assert_eq!(p.supplied.len(), 1);
+    let sol = &p.supplied[0];
+    assert_eq!(sol.amount.token.symbol, "SOL");
+    assert_eq!(
+        sol.amount.amount,
+        Decimal::from_str_exact("5.208333333").unwrap()
+    );
+    assert_eq!(
+        sol.amount.usd.as_ref().unwrap().amount,
+        Decimal::from_str_exact("781.24999995").unwrap()
+    );
+    assert!(sol.is_collateral);
+    assert_eq!(p.borrowed.len(), 1);
+    let usdc = &p.borrowed[0];
+    assert_eq!(usdc.amount.token.symbol, "USDC");
+    assert_eq!(
+        usdc.amount.amount,
+        Decimal::from_str_exact("200.45").unwrap()
+    );
+    assert_eq!(
+        usdc.amount.usd.as_ref().unwrap().amount,
+        Decimal::from_str_exact("200.45").unwrap()
+    );
+    // From the obligation's own refreshedStats (370 / 200), not a history point's (380 / 200).
+    assert_eq!(
+        p.health_factor,
+        Some(Decimal::from_str_exact("1.85").unwrap())
+    );
+    assert_eq!(p.market_id.as_deref(), Some("ob1"));
+}
+
+async fn onchain_err(obligations: &str, reserves: &[ReserveFixture]) -> Error {
+    read_err(&onchain_ctx(obligations, &live_point(LIVE_TS), reserves).1).await
+}
+
+fn assert_integrity(err: &Error, needle: &str) {
+    assert!(
+        matches!(err, Error::Integrity { message } if message.contains(needle)),
+        "expected Integrity({needle}), got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_obligation_emptied_after_its_point_reads_no_reserve() {
+    // Repaid and withdrawn after the newest point: the account holds no leg, so nothing is read.
+    let emptied = moved()
+        .replace(
+            r#""depositedAmount":"5000000000""#,
+            r#""depositedAmount":"0""#,
+        )
+        .replace("230584300921369395200000000", "0");
+    let (rpc, cx) = onchain_ctx(&emptied, &live_point(LIVE_TS), &onchain_reserves());
+    let p = read_lending(&cx).await;
+    assert!(p.supplied.is_empty() && p.borrowed.is_empty());
+    assert_eq!(multiple_accounts_calls(&rpc), 0);
+}
+
+#[tokio::test]
+async fn a_reserve_account_of_another_size_fails_closed() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.len = 8616;
+    assert_integrity(&onchain_err(&moved(), &[sol, usdc]).await, "known layout");
+}
+
+#[tokio::test]
+async fn a_reserve_account_without_the_reserve_discriminator_fails_closed() {
+    let [sol, usdc] = onchain_reserves();
+    let mut bytes = sol.bytes();
+    bytes[0] ^= 0xff;
+    let accounts = format!("[{},{}]", account_json(&bytes), account_json(&usdc.bytes()));
+    let (_, cx) = onchain_ctx_with(&moved(), &live_point(LIVE_TS), &accounts);
+    assert_integrity(&read_err(&cx).await, "known layout");
+}
+
+#[tokio::test]
+async fn a_missing_reserve_account_fails_closed() {
+    let [sol, _] = onchain_reserves();
+    let accounts = format!("[{},null]", account_json(&sol.bytes()));
+    let (_, cx) = onchain_ctx_with(&moved(), &live_point(LIVE_TS), &accounts);
+    assert_integrity(&read_err(&cx).await, "does not exist");
+}
+
+#[tokio::test]
+async fn a_reserve_of_another_market_or_mint_fails_closed() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.market = OTHER_MARKET;
+    assert_integrity(
+        &onchain_err(&moved(), &[sol, usdc]).await,
+        "belongs to market",
+    );
+    let [sol, mut usdc] = onchain_reserves();
+    usdc.mint = OTHER_MINT;
+    assert_integrity(
+        &onchain_err(&moved(), &[sol, usdc]).await,
+        "belongs to market",
+    );
+}
+
+#[tokio::test]
+async fn a_reserve_whose_decimals_differ_from_its_mint_fails_closed() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.decimals = 6;
+    assert_integrity(&onchain_err(&moved(), &[sol, usdc]).await, "decimals");
+}
+
+#[tokio::test]
+async fn a_zero_price_or_collateral_supply_fails_closed() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.price_sf = 0;
+    assert_integrity(&onchain_err(&moved(), &[sol, usdc]).await, "zero price");
+    let [mut sol, usdc] = onchain_reserves();
+    sol.collateral_supply = 0;
+    assert_integrity(
+        &onchain_err(&moved(), &[sol, usdc]).await,
+        "collateral supply",
+    );
+}
+
+#[tokio::test]
+async fn a_reserve_owing_more_fees_than_it_holds_fails_closed() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.protocol_fees_sf = 1_000_500_000_001 * SF;
+    assert_integrity(&onchain_err(&moved(), &[sol, usdc]).await, "more fees");
+}
+
+#[tokio::test]
+async fn a_reserve_price_older_than_the_on_chain_bound_fails_retryable() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.price_ts = (NOW - MAX_ONCHAIN_PRICE_AGE_SECS - 1) as u64;
+    let err = onchain_err(&moved(), &[sol.clone(), usdc.clone()]).await;
+    assert!(
+        matches!(&err, Error::Transient { message, .. } if message.contains("oracle price")),
+        "expected Transient(oracle price), got {err:?}"
+    );
+    assert!(err.is_retryable());
+    sol.price_ts = (NOW - MAX_ONCHAIN_PRICE_AGE_SECS) as u64;
+    let (_, cx) = onchain_ctx(&moved(), &live_point(LIVE_TS), &[sol, usdc]);
+    read_lending(&cx).await;
+}
+
+#[tokio::test]
+async fn a_reserve_price_timestamp_ahead_of_the_clock_fails_closed() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.price_ts = (NOW + 301) as u64;
+    assert_integrity(
+        &onchain_err(&moved(), &[sol.clone(), usdc.clone()]).await,
+        "ahead of the clock",
+    );
+    sol.price_ts = u64::MAX;
+    assert_integrity(
+        &onchain_err(&moved(), &[sol.clone(), usdc.clone()]).await,
+        "ahead of the clock",
+    );
+    // Within the drift a validator clock can show.
+    sol.price_ts = (NOW + 300) as u64;
+    let (_, cx) = onchain_ctx(&moved(), &live_point(LIVE_TS), &[sol, usdc]);
+    read_lending(&cx).await;
+}
+
+#[tokio::test]
+async fn a_borrow_rate_index_below_the_stored_one_fails_closed() {
+    let [sol, mut usdc] = onchain_reserves();
+    usdc.cumulative_borrow_rate = 999_999;
+    assert_integrity(&onchain_err(&moved(), &[sol, usdc]).await, "below");
+}
+
+#[tokio::test]
+async fn a_borrow_without_its_rate_index_fails_closed() {
+    let no_rate = moved().replace(
+        r#""cumulativeBorrowRateBsf":{"value":["1000000","0","0","0"]},"#,
+        "",
+    );
+    assert_integrity(
+        &onchain_err(&no_rate, &onchain_reserves()).await,
+        "cumulativeBorrowRateBsf",
+    );
+    let zero_rate = moved().replace(r#"["1000000","0","0","0"]"#, r#"["0","0","0","0"]"#);
+    assert_integrity(
+        &onchain_err(&zero_rate, &onchain_reserves()).await,
+        "zero borrow rate",
+    );
+}
+
+#[tokio::test]
+async fn on_chain_totals_must_agree_with_refreshed_stats() {
+    // 781.25 vs 788.5: 0.92% apart, within the bound.
+    let close = moved().replace(
+        r#""userTotalDeposit":"781.25""#,
+        r#""userTotalDeposit":"788.5""#,
+    );
+    let (_, cx) = onchain_ctx(&close, &live_point(LIVE_TS), &onchain_reserves());
+    read_lending(&cx).await;
+    // 781.25 vs 790: 1.1% apart, with every price fresh.
+    let off = moved().replace(
+        r#""userTotalDeposit":"781.25""#,
+        r#""userTotalDeposit":"790""#,
+    );
+    assert_integrity(
+        &onchain_err(&off, &onchain_reserves()).await,
+        "deposits total",
+    );
+    let off = moved().replace(
+        r#""userTotalBorrow":"200.45""#,
+        r#""userTotalBorrow":"180""#,
+    );
+    assert_integrity(
+        &onchain_err(&off, &onchain_reserves()).await,
+        "borrows total",
+    );
+    let missing = moved().replace(r#","userTotalBorrow":"200.45""#, "");
+    assert_integrity(
+        &onchain_err(&missing, &onchain_reserves()).await,
+        "userTotalBorrow",
+    );
+}
+
+#[tokio::test]
+async fn totals_off_refreshed_stats_at_an_aged_price_fail_retryable() {
+    // The SOL price was last refreshed 3 minutes ago: the market may have moved since, so a gap is
+    // not proof of a misread account.
+    let [mut sol, usdc] = onchain_reserves();
+    sol.price_ts = (NOW - MAX_FRESH_PRICE_AGE_SECS - 60) as u64;
+    let off = moved().replace(
+        r#""userTotalDeposit":"781.25""#,
+        r#""userTotalDeposit":"790""#,
+    );
+    let err = onchain_err(&off, &[sol.clone(), usdc.clone()]).await;
+    assert!(
+        matches!(&err, Error::Transient { message, .. } if message.contains("deposits total")),
+        "expected Transient(deposits total), got {err:?}"
+    );
+    // Exactly MAX_FRESH_PRICE_AGE_SECS old is still fresh.
+    sol.price_ts = (NOW - MAX_FRESH_PRICE_AGE_SECS) as u64;
+    assert_integrity(&onchain_err(&off, &[sol, usdc]).await, "deposits total");
+}
+
+#[tokio::test]
+async fn a_reserve_account_not_owned_by_klend_fails_closed() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.owner = "11111111111111111111111111111111";
+    assert_integrity(&onchain_err(&moved(), &[sol, usdc]).await, "not klend");
+}
+
+#[tokio::test]
+async fn a_reserve_read_before_the_obligation_update_fails_retryable() {
+    // The RPC node is behind the API's: it has not seen the transaction that refreshed this reserve.
+    let [sol, mut usdc] = onchain_reserves();
+    usdc.slot = 999;
+    let err = onchain_err(&moved(), &[sol, usdc]).await;
+    assert!(
+        matches!(&err, Error::Transient { message, .. } if message.contains("predates")),
+        "expected Transient(predates), got {err:?}"
+    );
+    let no_slot = moved().replace(r#","slot":"1000""#, "");
+    assert_integrity(
+        &onchain_err(&no_slot, &onchain_reserves()).await,
+        "lastUpdate.slot",
+    );
+}
+
+#[tokio::test]
+async fn refreshed_stats_equal_to_the_stored_values_fail_retryable() {
+    // The API served the USD totals the program stored at the last transaction instead of refreshing
+    // them: 781.24999995 and 200.45, as 2^60-scaled values.
+    let frozen = moved()
+        .replace(
+            r#""depositedValueSf":"864691128455135232000""#,
+            r#""depositedValueSf":"900719925416453124769""#,
+        )
+        .replace(
+            r#""borrowedAssetsMarketValueSf":"230584300921369395200""#,
+            r#""borrowedAssetsMarketValueSf":"231103115598442476339""#,
+        )
+        .replace(
+            r#""userTotalDeposit":"781.25""#,
+            r#""userTotalDeposit":"781.24999995""#,
+        );
+    let err = onchain_err(&frozen, &onchain_reserves()).await;
+    assert!(
+        matches!(&err, Error::Transient { message, .. } if message.contains("as of its last update")),
+        "expected Transient(frozen stats), got {err:?}"
+    );
+    // The market moved 4% since the transaction, so the stored totals also miss the legs at fresh
+    // prices: still retryable, not a misread account.
+    let moved_market = frozen
+        .replace(
+            r#""depositedValueSf":"900719925416453124769""#,
+            r#""depositedValueSf":"864691128455135232000""#,
+        )
+        .replace(
+            r#""userTotalDeposit":"781.24999995""#,
+            r#""userTotalDeposit":"750""#,
+        );
+    let err = onchain_err(&moved_market, &onchain_reserves()).await;
+    assert!(
+        matches!(&err, Error::Transient { message, .. } if message.contains("as of its last update")),
+        "expected Transient(frozen stats), got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_deposit_worth_under_one_base_unit_is_not_a_leg() {
+    // One share is worth under one lamport after a loss socialized across depositors.
+    let [mut sol, usdc] = onchain_reserves();
+    sol.available = 1;
+    sol.borrowed_sf = 0;
+    sol.protocol_fees_sf = 0;
+    sol.collateral_supply = 10_000_000_000;
+    let no_deposit = moved().replace(
+        r#""userTotalDeposit":"781.25""#,
+        r#""userTotalDeposit":"0""#,
+    );
+    let (_, cx) = onchain_ctx(&no_deposit, &live_point(LIVE_TS), &[sol, usdc]);
+    let p = read_lending(&cx).await;
+    assert!(p.supplied.is_empty());
+    assert_eq!(p.borrowed.len(), 1);
+}
+
+#[tokio::test]
+async fn a_leg_whose_value_overflows_fails_closed() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.price_sf = u128::MAX;
+    assert_integrity(&onchain_err(&moved(), &[sol, usdc]).await, "overflows");
+}
+
+#[tokio::test]
+async fn an_obligation_without_refreshed_stats_fails_closed() {
+    let no_stats = moved().replace(r#""refreshedStats":{"#, r#""refreshedStatz":{"#);
+    assert_integrity(
+        &onchain_err(&no_stats, &onchain_reserves()).await,
+        "no `refreshedStats`",
+    );
+}
+
+#[tokio::test]
+async fn unreadable_account_legs_fail_closed() {
+    for (from, to, needle) in [
+        (
+            r#""depositedAmount":"5000000000""#,
+            r#""depositedAmount":"5e9""#,
+            "/depositedAmount",
+        ),
+        (
+            r#""depositReserve":"ResSoL","#,
+            r#""depositReservez":"ResSoL","#,
+            "/depositReserve",
+        ),
+        (
+            r#""borrowReserve":"ResUsdc","#,
+            r#""borrowReservez":"ResUsdc","#,
+            "/borrowReserve",
+        ),
+        (
+            r#"["1000000","0","0","0"]"#,
+            r#"["1000000","0","0"]"#,
+            "4 limbs",
+        ),
+        (
+            r#"["1000000","0","0","0"]"#,
+            r#"["1000000","0","0","x"]"#,
+            "4 limbs",
+        ),
+    ] {
+        let broken = base58_reserves(&moved()).replace(from, to);
+        assert_ne!(
+            broken,
+            base58_reserves(&moved()),
+            "{from} not in the fixture"
+        );
+        assert_integrity(&onchain_err(&broken, &onchain_reserves()).await, needle);
+    }
+}
+
+#[tokio::test]
+async fn refreshed_stats_within_a_millionth_of_the_stored_values_read_as_frozen() {
+    // The stored totals read back as 781.249999949999 and 200.449999999999 (12 digits, floored).
+    let stored = moved()
+        .replace(
+            r#""depositedValueSf":"864691128455135232000""#,
+            r#""depositedValueSf":"900719925416453124769""#,
+        )
+        .replace(
+            r#""borrowedAssetsMarketValueSf":"230584300921369395200""#,
+            r#""borrowedAssetsMarketValueSf":"231103115598442476339""#,
+        );
+    let at_tolerance = stored.replace(
+        r#""userTotalDeposit":"781.25""#,
+        r#""userTotalDeposit":"781.250000949999""#,
+    );
+    let err = onchain_err(&at_tolerance, &onchain_reserves()).await;
+    assert!(
+        matches!(&err, Error::Transient { message, .. } if message.contains("as of its last update")),
+        "expected Transient(frozen stats), got {err:?}"
+    );
+    let past_tolerance = stored.replace(
+        r#""userTotalDeposit":"781.25""#,
+        r#""userTotalDeposit":"781.250000950000""#,
+    );
+    let (_, cx) = onchain_ctx(&past_tolerance, &live_point(LIVE_TS), &onchain_reserves());
+    assert_onchain_legs(&read_lending(&cx).await);
+}
+
+#[tokio::test]
+async fn a_transaction_at_the_point_timestamp_is_described_by_the_point() {
+    // The newest point (07:30:00) already holds a transaction stamped that same second.
+    let at_point = OBLIGATIONS.replace("1799827200", "1799998200");
+    let (rpc, cx) = onchain_ctx(&at_point, &live_point(LIVE_TS), &onchain_reserves());
+    let p = read_lending(&cx).await;
+    assert_eq!(
+        p.health_factor,
+        Some(Decimal::from_str_exact("1.9").unwrap()),
+        "from the point"
+    );
+    assert_eq!(multiple_accounts_calls(&rpc), 0);
+    let after_point = OBLIGATIONS.replace("1799827200", "1799998201");
+    let (rpc, cx) = onchain_ctx(&after_point, &live_point(LIVE_TS), &onchain_reserves());
+    assert_onchain_legs(&read_lending(&cx).await);
+    assert_eq!(multiple_accounts_calls(&rpc), 1);
 }
