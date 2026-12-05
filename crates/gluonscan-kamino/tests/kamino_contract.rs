@@ -2247,6 +2247,22 @@ async fn refreshed_stats_equal_to_the_stored_values_fail_retryable() {
         matches!(&err, Error::Transient { message, .. } if message.contains("as of its last update")),
         "expected Transient(frozen stats), got {err:?}"
     );
+    // The market moved 4% since the transaction, so the stored totals also miss the legs at fresh
+    // prices: still retryable, not a misread account.
+    let moved_market = frozen
+        .replace(
+            r#""depositedValueSf":"900719925416453124769""#,
+            r#""depositedValueSf":"864691128455135232000""#,
+        )
+        .replace(
+            r#""userTotalDeposit":"781.24999995""#,
+            r#""userTotalDeposit":"750""#,
+        );
+    let err = onchain_err(&moved_market, &onchain_reserves()).await;
+    assert!(
+        matches!(&err, Error::Transient { message, .. } if message.contains("as of its last update")),
+        "expected Transient(frozen stats), got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -2265,4 +2281,106 @@ async fn a_deposit_worth_under_one_base_unit_is_not_a_leg() {
     let p = read_lending(&cx).await;
     assert!(p.supplied.is_empty());
     assert_eq!(p.borrowed.len(), 1);
+}
+
+#[tokio::test]
+async fn a_leg_whose_value_overflows_fails_closed() {
+    let [mut sol, usdc] = onchain_reserves();
+    sol.price_sf = u128::MAX;
+    assert_integrity(&onchain_err(&moved(), &[sol, usdc]).await, "overflows");
+}
+
+#[tokio::test]
+async fn an_obligation_without_refreshed_stats_fails_closed() {
+    let no_stats = moved().replace(r#""refreshedStats":{"#, r#""refreshedStatz":{"#);
+    assert_integrity(
+        &onchain_err(&no_stats, &onchain_reserves()).await,
+        "no `refreshedStats`",
+    );
+}
+
+#[tokio::test]
+async fn unreadable_account_legs_fail_closed() {
+    for (from, to, needle) in [
+        (
+            r#""depositedAmount":"5000000000""#,
+            r#""depositedAmount":"5e9""#,
+            "/depositedAmount",
+        ),
+        (
+            r#""depositReserve":"ResSoL","#,
+            r#""depositReservez":"ResSoL","#,
+            "/depositReserve",
+        ),
+        (
+            r#""borrowReserve":"ResUsdc","#,
+            r#""borrowReservez":"ResUsdc","#,
+            "/borrowReserve",
+        ),
+        (
+            r#"["1000000","0","0","0"]"#,
+            r#"["1000000","0","0"]"#,
+            "4 limbs",
+        ),
+        (
+            r#"["1000000","0","0","0"]"#,
+            r#"["1000000","0","0","x"]"#,
+            "4 limbs",
+        ),
+    ] {
+        let broken = base58_reserves(&moved()).replace(from, to);
+        assert_ne!(
+            broken,
+            base58_reserves(&moved()),
+            "{from} not in the fixture"
+        );
+        assert_integrity(&onchain_err(&broken, &onchain_reserves()).await, needle);
+    }
+}
+
+#[tokio::test]
+async fn refreshed_stats_within_a_millionth_of_the_stored_values_read_as_frozen() {
+    // The stored totals read back as 781.249999949999 and 200.449999999999 (12 digits, floored).
+    let stored = moved()
+        .replace(
+            r#""depositedValueSf":"864691128455135232000""#,
+            r#""depositedValueSf":"900719925416453124769""#,
+        )
+        .replace(
+            r#""borrowedAssetsMarketValueSf":"230584300921369395200""#,
+            r#""borrowedAssetsMarketValueSf":"231103115598442476339""#,
+        );
+    let at_tolerance = stored.replace(
+        r#""userTotalDeposit":"781.25""#,
+        r#""userTotalDeposit":"781.250000949999""#,
+    );
+    let err = onchain_err(&at_tolerance, &onchain_reserves()).await;
+    assert!(
+        matches!(&err, Error::Transient { message, .. } if message.contains("as of its last update")),
+        "expected Transient(frozen stats), got {err:?}"
+    );
+    let past_tolerance = stored.replace(
+        r#""userTotalDeposit":"781.25""#,
+        r#""userTotalDeposit":"781.250000950000""#,
+    );
+    let (_, cx) = onchain_ctx(&past_tolerance, &live_point(LIVE_TS), &onchain_reserves());
+    assert_onchain_legs(&read_lending(&cx).await);
+}
+
+#[tokio::test]
+async fn a_transaction_at_the_point_timestamp_is_described_by_the_point() {
+    // The newest point (07:30:00) already holds a transaction stamped that same second.
+    let at_point = OBLIGATIONS.replace("1799827200", "1799998200");
+    let (rpc, cx) = onchain_ctx(&at_point, &live_point(LIVE_TS), &onchain_reserves());
+    let p = read_lending(&cx).await;
+    assert_eq!(
+        p.health_factor,
+        Some(Decimal::from_str_exact("1.9").unwrap()),
+        "from the point"
+    );
+    assert_eq!(multiple_accounts_calls(&rpc), 0);
+    let after_point = OBLIGATIONS.replace("1799827200", "1799998201");
+    let (rpc, cx) = onchain_ctx(&after_point, &live_point(LIVE_TS), &onchain_reserves());
+    assert_onchain_legs(&read_lending(&cx).await);
+    assert_eq!(multiple_accounts_calls(&rpc), 1);
 }

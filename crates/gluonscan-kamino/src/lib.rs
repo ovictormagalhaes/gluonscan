@@ -594,6 +594,10 @@ pub const MAX_ONCHAIN_STATS_GAP: Decimal = Decimal::from_parts(1, 0, 0, false, 2
 pub const MAX_ONCHAIN_PRICE_AGE_SECS: i64 = 15 * 60;
 /// Reserve price age up to which a gap off the `refreshedStats` cannot be market movement.
 pub const MAX_FRESH_PRICE_AGE_SECS: i64 = 120;
+/// Largest difference between `refreshedStats` and the account's stored values at which the stats
+/// read as not refreshed: refreshed stats move with every price tick, stored ones only on a
+/// transaction.
+const FROZEN_STATS_TOLERANCE: Decimal = Decimal::from_parts(1, 0, 0, false, 6);
 /// How far ahead of the clock a reserve's price timestamp may sit (validator clock drift); further
 /// ahead is not a timestamp klend writes.
 const MAX_PRICE_CLOCK_SKEW_SECS: i64 = 300;
@@ -831,8 +835,9 @@ async fn onchain_point(
     let stats = ob.get("refreshedStats").ok_or_else(|| Error::Integrity {
         message: format!("Kamino obligation {obligation} has no `refreshedStats`"),
     })?;
+    let mut totals = Vec::with_capacity(2);
     let mut frozen = true;
-    for (side, ours, field, frozen_field) in [
+    for (side, ours, field, stored_field) in [
         (
             "deposits",
             supplied_usd,
@@ -852,8 +857,22 @@ async fn onchain_point(
             ),
         })?;
         let stored =
-            sf_usd(state_int(ob, frozen_field, obligation)?).ok_or_else(|| overflow(obligation))?;
+            sf_usd(state_int(ob, stored_field, obligation)?).ok_or_else(|| overflow(obligation))?;
         frozen &= (api - stored).abs() <= FROZEN_STATS_TOLERANCE;
+        totals.push((side, ours, api));
+    }
+    // Stats equal to the values the program stored at the last transaction were not refreshed, so
+    // their health factor would describe that moment, not this one. Checked before the totals: such
+    // stats also miss the legs once the market has moved, which is no misread of the accounts.
+    if frozen && !supplied_usd.is_zero() {
+        return Err(Error::Transient {
+            message: format!(
+                "Kamino obligation {obligation} refreshedStats are the account's values as of its last update"
+            ),
+            retry_after: None,
+        });
+    }
+    for (side, ours, api) in totals {
         if !within_stats_gap(ours, api) {
             let message = format!(
                 "Kamino obligation {obligation} on-chain {side} total ${ours} is off its refreshedStats ${api}"
@@ -867,16 +886,6 @@ async fn onchain_point(
                 }
             });
         }
-    }
-    // Stats equal to the values the program stored at the last transaction were not refreshed, so
-    // their health factor would describe that moment, not this one.
-    if frozen && !supplied_usd.is_zero() {
-        return Err(Error::Transient {
-            message: format!(
-                "Kamino obligation {obligation} refreshedStats are the account's values as of its last update"
-            ),
-            retry_after: None,
-        });
     }
 
     Ok(serde_json::json!({
@@ -1001,11 +1010,6 @@ fn leg_usd(raw: U256, state: &ReserveState) -> Option<Decimal> {
     let mantissa = i128::try_from(u128::try_from(scaled).ok()?).ok()?;
     Decimal::try_from_i128_with_scale(mantissa, ONCHAIN_USD_SCALE).ok()
 }
-
-/// Largest difference between `refreshedStats` and the account's stored values at which the stats
-/// read as not refreshed: refreshed stats move with every price tick, stored ones only on a
-/// transaction.
-const FROZEN_STATS_TOLERANCE: Decimal = Decimal::from_parts(1, 0, 0, false, 6);
 
 /// A klend `_sf` USD value (`2^SF_BITS` scaled) as a [`Decimal`] of [`ONCHAIN_USD_SCALE`] digits.
 fn sf_usd(sf: U256) -> Option<Decimal> {
@@ -2076,10 +2080,28 @@ mod tests {
     #[test]
     fn a_reserve_account_of_another_layout_is_refused() {
         let data = live_usdc_reserve();
-        assert!(decode_reserve("r", &data[..RESERVE_LEN - 8]).is_err());
         let mut foreign = data.clone();
         foreign[7] ^= 1;
-        assert!(decode_reserve("r", &foreign).is_err());
+        for bytes in [&data[..RESERVE_LEN - 8], &foreign[..]] {
+            let err = decode_reserve("r", bytes).err().unwrap();
+            assert!(
+                matches!(&err, Error::Integrity { message } if message.contains("known layout")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mul_div_refuses_a_zero_denominator_and_a_quotient_over_256_bits() {
+        assert_eq!(
+            mul_div(U256::from(6u64), U256::from(7u64), U512::from(4u64)),
+            Some(U256::from(10u64))
+        );
+        assert_eq!(
+            mul_div(U256::from(6u64), U256::from(7u64), U512::ZERO),
+            None
+        );
+        assert_eq!(mul_div(U256::MAX, U256::from(2u64), U512::from(1u64)), None);
     }
 
     #[test]

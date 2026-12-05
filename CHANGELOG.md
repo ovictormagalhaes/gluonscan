@@ -33,12 +33,13 @@ lockstep: one version, one tag, all crates.
     the market may have moved after that price.
 
   It fails as `Integrity` when a reserve account:
-  - is not owned by klend, or has another size, discriminator, market or mint;
+  - does not exist, is not owned by klend, or has another size, discriminator, market or mint;
   - has decimals that differ from its mint's;
   - has a zero price, zero collateral supply, or a price timestamp ahead of the clock;
-  - has a borrow rate index below the debt's;
+  - holds less liquidity than its fees, or has a borrow rate index below the debt's;
 
-  or when the totals miss the stats with every price fresh. A deposit worth under one base unit is
+  when the account `state` misses a leg's reserve, amount or 4-limb non-zero borrow rate index, or
+  the obligation has no `refreshedStats`; or when the totals miss the stats with every price fresh. A deposit worth under one base unit is
   not a leg.
 
 ### Added

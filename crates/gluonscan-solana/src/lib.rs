@@ -500,7 +500,10 @@ mod tests {
         let err = get_multiple_owned_accounts(&rpc, &["A1"])
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::Integrity { .. }), "{err:?}");
+        assert!(
+            matches!(&err, Error::Integrity { message } if message.contains("has no owner")),
+            "{err:?}"
+        );
     }
 
     #[test]
