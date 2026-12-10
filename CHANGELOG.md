@@ -8,6 +8,13 @@ lockstep: one version, one tag, all crates.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-10
+
+Stable release of the 0.3.3 line; the API is the 0.3.3-beta.1 surface, unchanged. A Kamino
+obligation read right after a transaction computes its legs on-chain from the account `state` and
+its reserves instead of failing as retryable until the hourly history catches up, and
+`gluonscan_solana::get_multiple_owned_accounts` returns each account with its owning program.
+
 ## [0.3.3-beta.1] - 2026-12-05
 
 ### Fixed
@@ -900,7 +907,9 @@ Initial preview release. APIs are pre-1.0 and may change in any release.
   `aave`, `uniswap`, `pendle`, `kamino`, `raydium`, `prices`, `wallet`; the `evm` and `solana`
   umbrellas; and `full` (default).
 
-[Unreleased]: https://github.com/ovictormagalhaes/gluonscan/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/ovictormagalhaes/gluonscan/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/ovictormagalhaes/gluonscan/compare/v0.3.3-beta.1...v0.3.3
+[0.3.3-beta.1]: https://github.com/ovictormagalhaes/gluonscan/compare/v0.3.2...v0.3.3-beta.1
 [0.3.2]: https://github.com/ovictormagalhaes/gluonscan/compare/v0.3.2-beta.1...v0.3.2
 [0.3.2-beta.1]: https://github.com/ovictormagalhaes/gluonscan/compare/v0.3.1...v0.3.2-beta.1
 [0.3.1]: https://github.com/ovictormagalhaes/gluonscan/compare/v0.3.1-beta.2...v0.3.1
